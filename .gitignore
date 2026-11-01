@@ -1,0 +1,6 @@
+.pio/
+.vscode/
+managed_components/
+sdkconfig.*
+!sdkconfig.defaults
+include/wifi_credentials.h
