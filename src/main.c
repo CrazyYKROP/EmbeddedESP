@@ -1,9 +1,10 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
-#include "eng_font5x7.h"
+#include "display.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "fs_logger.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -11,7 +12,6 @@
 #include "freertos/task.h"
 #include "relay.h"
 #include "sg90.h"
-#include "ssd1306.h"
 #include "uart.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -44,11 +44,8 @@
 // Адреси I2C
 #define BME280_ADDR 0x76 // Якщо не знайдено, змініть на 0x77
 #define DS1307_ADDR 0x68
-#define OLED_ADDR 0x3C
-#define OLED_TEXT_COLS (SSD1306_WIDTH / 6)
-#define OLED_LOG_ROWS (SSD1306_PAGES - 1)
-#define INPUT_CAPACITY 128
-#define UART_INPUT_COLS 77
+#define u8InputCapacity 128
+#define u8UartInputCols 77
 
 static const char *TAG = "LOGGER";
 
@@ -73,149 +70,88 @@ static QueueHandle_t g_sensor_trigger_queue;
 static adc_oneshot_unit_handle_t g_adc1_handle;
 static i2c_master_bus_handle_t g_i2c_bus_handle;
 
-static SemaphoreHandle_t g_console_mutex;
-static i2c_master_dev_handle_t g_oled;
-static char g_oled_log[OLED_LOG_ROWS][OLED_TEXT_COLS + 1];
-static char g_input[INPUT_CAPACITY];
-static bool g_stdin_nonblocking;
+static SemaphoreHandle_t hConsoleMutex;
+static char acInput[u8InputCapacity];
+static bool fStdinNonblocking;
+static bool fShowingLog;
+static bool fReadingLog;
 
-static void init_display(void)
+static void write_terminal(const char *pcText)
 {
-    const i2c_device_config_t config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = OLED_ADDR,
-        .scl_speed_hz = 100000,
-    };
-    esp_err_t err = i2c_master_probe(g_i2c_bus_handle, OLED_ADDR, 50);
-    if (err == ESP_OK)
-    {
-        err = i2c_master_bus_add_device(g_i2c_bus_handle, &config, &g_oled);
-    }
-    if (err == ESP_OK)
-    {
-        err = ssd1306_init(g_oled);
-        if (err != ESP_OK)
-        {
-            i2c_master_bus_rm_device(g_oled);
-            g_oled = NULL;
-        }
-    }
-    if (err != ESP_OK)
-    {
-        ESP_LOGW(TAG, "OLED unavailable: %s", esp_err_to_name(err));
-    }
+    uart_write_bytes(UART_PORT_NUM, pcText, strlen(pcText));
+    fputs(pcText, stdout);
 }
 
-static void draw_oled_row(uint8_t row, const char *text)
+static const char *input_tail(size_t szWidth)
 {
-    if (g_oled == NULL)
+    size_t szLength = strlen(acInput);
+    return acInput + (szLength > szWidth ? szLength - szWidth : 0);
+}
+
+// Called with hConsoleMutex held so a log cannot interrupt a prompt redraw.
+static void draw_input(void)
+{
+    if (fShowingLog)
     {
+        display_draw_input(acInput);
         return;
     }
 
-    uint8_t pixels[SSD1306_WIDTH] = {0};
-    for (size_t col = 0; col < OLED_TEXT_COLS && text[col] != '\0'; ++col)
+    char acPrompt[sizeof("\r\x1b[2K> ") + u8UartInputCols];
+    snprintf(acPrompt, sizeof(acPrompt), "\r\x1b[2K> %s", input_tail(u8UartInputCols));
+    write_terminal(acPrompt);
+
+    display_draw_input(acInput);
+}
+
+static void console_print(const char *pcFormat, ...)
+{
+    char acMessage[256];
+    va_list vaArgs;
+    va_start(vaArgs, pcFormat);
+    vsnprintf(acMessage, sizeof(acMessage), pcFormat, vaArgs);
+    va_end(vaArgs);
+
+    xSemaphoreTake(hConsoleMutex, portMAX_DELAY);
+    esp_err_t errWrite = fs_logger_append(acMessage);
+    if (errWrite != ESP_OK && errWrite != ESP_ERR_INVALID_STATE)
+        ESP_LOGW(TAG, "Failed to append log entry");
+
+    if (!fShowingLog)
+        write_terminal("\r\x1b[2K");
+    const char *pcText = acMessage;
+    while (*pcText != '\0')
     {
-        unsigned char c = text[col];
-        if (c < ' ' || c > '~')
+        size_t szLineLength = strcspn(pcText, "\n");
+        if (!fShowingLog)
         {
-            c = '?';
-        }
-        memcpy(&pixels[col * 6], font5x7[c - ' '], 5);
-    }
-
-    const uint8_t window[] = {0x21, 0, SSD1306_WIDTH - 1, 0x22, row, row};
-    esp_err_t err = ssd1306_send_commands(g_oled, window, sizeof(window));
-    if (err == ESP_OK)
-    {
-        err = ssd1306_send_data(g_oled, pixels, sizeof(pixels));
-    }
-    if (err != ESP_OK)
-    {
-        i2c_master_bus_rm_device(g_oled);
-        g_oled = NULL;
-        ESP_LOGW(TAG, "OLED write failed: %s", esp_err_to_name(err));
-    }
-}
-
-static void write_terminal(const char *text)
-{
-    uart_write_bytes(UART_PORT_NUM, text, strlen(text));
-    fputs(text, stdout);
-}
-
-static const char *input_tail(size_t width)
-{
-    size_t length = strlen(g_input);
-    return g_input + (length > width ? length - width : 0);
-}
-
-// Called with g_console_mutex held so a log cannot interrupt a prompt redraw.
-static void draw_input(void)
-{
-    char prompt[sizeof("\r\x1b[2K> ") + UART_INPUT_COLS];
-    snprintf(prompt, sizeof(prompt), "\r\x1b[2K> %s", input_tail(UART_INPUT_COLS));
-    write_terminal(prompt);
-
-    char oled_prompt[OLED_TEXT_COLS + 1];
-    snprintf(oled_prompt, sizeof(oled_prompt), "> %s", input_tail(OLED_TEXT_COLS - 2));
-    draw_oled_row(OLED_LOG_ROWS, oled_prompt);
-}
-
-static void console_print(const char *format, ...)
-{
-    char message[256];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(message, sizeof(message), format, args);
-    va_end(args);
-
-    xSemaphoreTake(g_console_mutex, portMAX_DELAY);
-    write_terminal("\r\x1b[2K");
-    const char *text = message;
-    while (*text != '\0')
-    {
-        size_t line_length = strcspn(text, "\n");
-        uart_write_bytes(UART_PORT_NUM, text, line_length);
-        uart_write_bytes(UART_PORT_NUM, "\r\n", 2);
-        fprintf(stdout, "%.*s\n", (int)line_length, text);
-
-        for (size_t offset = 0; offset < line_length; offset += OLED_TEXT_COLS)
-        {
-            memmove(g_oled_log[0], g_oled_log[1], sizeof(g_oled_log) - sizeof(g_oled_log[0]));
-            size_t count = line_length - offset;
-            if (count > OLED_TEXT_COLS)
-            {
-                count = OLED_TEXT_COLS;
-            }
-            memcpy(g_oled_log[OLED_LOG_ROWS - 1], text + offset, count);
-            g_oled_log[OLED_LOG_ROWS - 1][count] = '\0';
+            uart_write_bytes(UART_PORT_NUM, pcText, szLineLength);
+            uart_write_bytes(UART_PORT_NUM, "\r\n", 2);
+            fprintf(stdout, "%.*s\n", (int)szLineLength, pcText);
         }
 
-        text += line_length;
-        if (*text == '\n')
+        display_append_line(pcText, szLineLength);
+        pcText += szLineLength;
+        if (*pcText == '\n')
         {
-            ++text;
+            ++pcText;
         }
     }
 
-    for (uint8_t row = 0; row < OLED_LOG_ROWS; ++row)
-    {
-        draw_oled_row(row, g_oled_log[row]);
-    }
+    display_draw_log();
     draw_input();
-    xSemaphoreGive(g_console_mutex);
+    xSemaphoreGive(hConsoleMutex);
 }
 
-static void update_input(const char *line)
+static void update_input(const char *pcLine)
 {
-    xSemaphoreTake(g_console_mutex, portMAX_DELAY);
-    if (strcmp(g_input, line) != 0)
+    xSemaphoreTake(hConsoleMutex, portMAX_DELAY);
+    if (strcmp(acInput, pcLine) != 0)
     {
-        strcpy(g_input, line);
+        strcpy(acInput, pcLine);
         draw_input();
     }
-    xSemaphoreGive(g_console_mutex);
+    xSemaphoreGive(hConsoleMutex);
 }
 
 // --- 1. Ініціалізація RTC (Встановлення початкового часу) ---
@@ -316,127 +252,190 @@ void sensor_task(void *pvParameters)
     }
 }
 
-static void run_command(const char *line)
+static void print_log_line(const char *pcLine)
 {
-    char response[INPUT_CAPACITY + 32];
+    xSemaphoreTake(hConsoleMutex, portMAX_DELAY);
+    write_terminal("\t");
+    write_terminal(pcLine);
+    write_terminal("\r\n");
+    xSemaphoreGive(hConsoleMutex);
+}
+
+static void run_command(const char *pcLine)
+{
+    if (fShowingLog)
+    {
+        if (strcmp(pcLine, "EXIT") == 0)
+        {
+            fs_logger_end_read();
+            fReadingLog = false;
+            xSemaphoreTake(hConsoleMutex, portMAX_DELAY);
+            fShowingLog = false;
+            xSemaphoreGive(hConsoleMutex);
+            console_print("> EXIT\nOK: Live output resumed");
+        }
+        else
+        {
+            write_terminal("Type EXIT to resume live output.\r\n");
+        }
+        return;
+    }
+
+    if (strcmp(pcLine, "SHOW LOG") == 0)
+    {
+        xSemaphoreTake(hConsoleMutex, portMAX_DELAY);
+        fReadingLog = fs_logger_begin_read() == ESP_OK;
+        fShowingLog = fReadingLog;
+        if (fReadingLog)
+        {
+            write_terminal("\r\x1b[2K> SHOW LOG (type EXIT to resume)\r\n");
+            if (fs_logger_append("> SHOW LOG") == ESP_FAIL)
+                ESP_LOGW(TAG, "Failed to append log entry");
+        }
+        xSemaphoreGive(hConsoleMutex);
+        if (!fReadingLog)
+            console_print("> SHOW LOG\nERR: Cannot read log");
+        return;
+    }
+
+    char acResponse[u8InputCapacity + 32];
 
     xSemaphoreTake(g_cfg_mutex, portMAX_DELAY);
-    if (strncmp(line, "SET TEMP ", 9) == 0)
+    if (strncmp(pcLine, "SET TEMP ", 9) == 0)
     {
-        sys_cfg.temp_threshold = strtof(line + 9, NULL);
-        snprintf(response, sizeof(response), "OK: TEMP %.1f C", sys_cfg.temp_threshold);
+        sys_cfg.temp_threshold = strtof(pcLine + 9, NULL);
+        snprintf(acResponse, sizeof(acResponse), "OK: TEMP %.1f C", sys_cfg.temp_threshold);
     }
-    else if (strncmp(line, "SET LIGHT ", 10) == 0)
+    else if (strncmp(pcLine, "SET LIGHT ", 10) == 0)
     {
-        sys_cfg.light_threshold = atoi(line + 10);
-        snprintf(response, sizeof(response), "OK: LIGHT %d", sys_cfg.light_threshold);
+        sys_cfg.light_threshold = atoi(pcLine + 10);
+        snprintf(acResponse, sizeof(acResponse), "OK: LIGHT %d", sys_cfg.light_threshold);
     }
-    else if (strcmp(line, "RELAY ON") == 0 || strcmp(line, "RELAY OFF") == 0)
-    {
-        sys_cfg.manual_override = true;
-        sys_cfg.manual_relay_state = strcmp(line, "RELAY ON") == 0;
-        snprintf(response, sizeof(response), "OK: RELAY %s\nMODE MANUAL", sys_cfg.manual_relay_state ? "ON" : "OFF");
-    }
-    else if (strncmp(line, "PWM ", 4) == 0)
+    else if (strcmp(pcLine, "RELAY ON") == 0 || strcmp(pcLine, "RELAY OFF") == 0)
     {
         sys_cfg.manual_override = true;
-        sys_cfg.manual_pwm_percent = atoi(line + 4);
-        snprintf(response, sizeof(response), "OK: PWM %d%%\nMODE MANUAL", sys_cfg.manual_pwm_percent);
+        sys_cfg.manual_relay_state = strcmp(pcLine, "RELAY ON") == 0;
+        snprintf(acResponse, sizeof(acResponse), "OK: RELAY %s\nMODE MANUAL", sys_cfg.manual_relay_state ? "ON" : "OFF");
     }
-    else if (strcmp(line, "MODE AUTO") == 0)
+    else if (strncmp(pcLine, "PWM ", 4) == 0)
+    {
+        sys_cfg.manual_override = true;
+        sys_cfg.manual_pwm_percent = atoi(pcLine + 4);
+        snprintf(acResponse, sizeof(acResponse), "OK: PWM %d%%\nMODE MANUAL", sys_cfg.manual_pwm_percent);
+    }
+    else if (strcmp(pcLine, "MODE AUTO") == 0)
     {
         sys_cfg.manual_override = false;
-        snprintf(response, sizeof(response), "OK: MODE AUTO");
+        snprintf(acResponse, sizeof(acResponse), "OK: MODE AUTO");
     }
     else
     {
-        snprintf(response, sizeof(response), "ERR: Unknown command '%s'", line);
+        snprintf(acResponse, sizeof(acResponse), "ERR: Unknown command");
     }
     xSemaphoreGive(g_cfg_mutex);
-    console_print("%s", response);
+    console_print("> %s\n%s", pcLine, acResponse);
 }
 
 typedef struct
 {
-    char line[INPUT_CAPACITY];
-    size_t length;
-    size_t overflow;
+    char acLine[u8InputCapacity];
+    size_t szLength;
+    size_t szOverflow;
 } console_input_t;
 
-static void receive_input(console_input_t *input, const uint8_t *bytes, int count)
+static void receive_input(console_input_t *pInput, const uint8_t *pu8Bytes, size_t szCount)
 {
-    bool changed = false;
-    for (int i = 0; i < count; ++i)
+    bool fChanged = false;
+    for (size_t szIndex = 0; szIndex < szCount; ++szIndex)
     {
-        uint8_t c = bytes[i];
-        if (c == '\r' || c == '\n')
+        uint8_t u8Byte = pu8Bytes[szIndex];
+        if (u8Byte == '\r' || u8Byte == '\n')
         {
-            if (input->length != 0)
+            if (pInput->szLength != 0)
             {
                 update_input("");
-                if (input->overflow == 0)
+                if (pInput->szOverflow == 0)
                 {
-                    run_command(input->line);
+                    run_command(pInput->acLine);
                 }
                 else
                 {
                     console_print("ERR: Input too long");
                 }
-                input->length = 0;
-                input->overflow = 0;
-                input->line[0] = '\0';
-                changed = false;
+                pInput->szLength = 0;
+                pInput->szOverflow = 0;
+                pInput->acLine[0] = '\0';
+                fChanged = false;
             }
         }
-        else if (c == '\b' || c == 0x7F)
+        else if (u8Byte == '\b' || u8Byte == 0x7F)
         {
-            if (input->overflow != 0)
+            if (pInput->szOverflow != 0)
             {
-                --input->overflow;
+                --pInput->szOverflow;
             }
-            else if (input->length != 0)
+            else if (pInput->szLength != 0)
             {
-                input->line[--input->length] = '\0';
-                changed = true;
+                pInput->acLine[--pInput->szLength] = '\0';
+                fChanged = true;
             }
         }
-        else if (c >= ' ' && c <= '~')
+        else if (u8Byte >= ' ' && u8Byte <= '~')
         {
-            if (input->length < sizeof(input->line) - 1)
+            if (pInput->szLength < sizeof(pInput->acLine) - 1)
             {
-                input->line[input->length++] = (char)c;
-                input->line[input->length] = '\0';
-                changed = true;
+                pInput->acLine[pInput->szLength++] = (char)u8Byte;
+                pInput->acLine[pInput->szLength] = '\0';
+                fChanged = true;
             }
             else
             {
-                ++input->overflow;
+                ++pInput->szOverflow;
             }
         }
     }
 
-    if (changed)
+    if (fChanged)
     {
-        update_input(input->line);
+        update_input(pInput->acLine);
     }
 }
 
 void console_task(void *pvParameters)
 {
-    console_input_t uart_input = {0};
-    console_input_t stdin_input = {0};
-    uint8_t bytes[128];
+    console_input_t sUartInput = {0};
+    console_input_t sStdinInput = {0};
+    uint8_t au8Bytes[128];
 
-    console_print("Commands:\nSET TEMP <value>\nSET LIGHT <0-4095>\nRELAY <ON|OFF>\nPWM <0-100>\nMODE AUTO");
+    console_print("Commands:\nSET TEMP <value>\nSET LIGHT <0-4095>\nRELAY <ON|OFF>\nPWM <0-100>\nMODE AUTO\nSHOW LOG\nEXIT (leave log view)");
 
     while (1)
     {
-        int count = uart_read_bytes(UART_PORT_NUM, bytes, sizeof(bytes), pdMS_TO_TICKS(20));
-        receive_input(&uart_input, bytes, count);
-        if (g_stdin_nonblocking)
+        int iCount = uart_read_bytes(UART_PORT_NUM, au8Bytes, sizeof(au8Bytes), fReadingLog ? 0 : pdMS_TO_TICKS(20));
+        if (iCount > 0)
         {
-            count = read(STDIN_FILENO, bytes, sizeof(bytes));
-            receive_input(&stdin_input, bytes, count);
+            receive_input(&sUartInput, au8Bytes, (size_t)iCount);
+        }
+        if (fStdinNonblocking)
+        {
+            iCount = read(STDIN_FILENO, au8Bytes, sizeof(au8Bytes));
+            if (iCount > 0)
+            {
+                receive_input(&sStdinInput, au8Bytes, (size_t)iCount);
+            }
+        }
+        // Poll both input sources between lines so EXIT can interrupt a long dump.
+        if (fReadingLog)
+        {
+            esp_err_t errRead = fs_logger_read_next(print_log_line);
+            if (errRead != ESP_OK)
+            {
+                fs_logger_end_read();
+                fReadingLog = false;
+                write_terminal(errRead == ESP_ERR_NOT_FOUND
+                                   ? "End of log. Type EXIT to resume.\r\n"
+                                   : "Log read failed. Type EXIT to resume.\r\n");
+            }
         }
     }
 }
@@ -458,17 +457,23 @@ esp_err_t init_i2c(gpio_num_t gpio_sda, gpio_num_t gpio_scl)
 
 void app_main(void)
 {
+    esp_err_t errStorage = fs_logger_init();
+    if (errStorage != ESP_OK)
+        ESP_LOGE(TAG, "Cannot mount /spiffs: %s", esp_err_to_name(errStorage));
+    else
+        ESP_LOGI(TAG, "Mounted /spiffs");
+
     // 1. Вимикаємо буферизацію для миттєвого виводу printf
     setvbuf(stdout, NULL, _IONBF, 0);
 
     // 2. Переводимо stdin у неблокуючий режим (важливо для FreeRTOS!)
-    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-    g_stdin_nonblocking = flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0;
+    int iFlags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fStdinNonblocking = iFlags >= 0 && fcntl(STDIN_FILENO, F_SETFL, iFlags | O_NONBLOCK) == 0;
 
     g_cfg_mutex = xSemaphoreCreateMutex();
-    g_console_mutex = xSemaphoreCreateMutex();
+    hConsoleMutex = xSemaphoreCreateMutex();
 
-    if (g_cfg_mutex == NULL || g_console_mutex == NULL)
+    if (g_cfg_mutex == NULL || hConsoleMutex == NULL)
     {
         ESP_LOGE(TAG, "Failed to allocate mutexes");
         return;
@@ -489,7 +494,7 @@ void app_main(void)
     ESP_ERROR_CHECK(
         init_uart_8N1(UART_PORT_NUM, UART_BAUD_RATE, UART_RX_PIN, UART_TX_PIN, UART_BUF_SIZE, 0, 0, NULL, 0));
 
-    init_display();
+    display_init(g_i2c_bus_handle);
     init_rtc_time();
 
     ESP_ERROR_CHECK(
